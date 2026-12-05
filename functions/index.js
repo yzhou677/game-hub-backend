@@ -694,13 +694,18 @@ app.use((req, res) => {
 });
 
 app.use((err, req, res, next) => {
+    const invalidJson = err && err.type === "entity.parse.failed";
     logRequestError({
         uid: req.user && req.user.uid,
-        code: "INTERNAL",
+        code: invalidJson ? "INVALID_INPUT" : "INTERNAL",
         err,
     });
     if (res.headersSent) {
         next(err);
+        return;
+    }
+    if (invalidJson) {
+        sendError(res, 400, "INVALID_INPUT", "Request body must be valid JSON.");
         return;
     }
     sendError(res, 500, "INTERNAL", "Something went wrong.");
