@@ -1,10 +1,13 @@
 const cors = require("cors");
 const express = require("express");
 const admin = require("firebase-admin");
-const functions = require("firebase-functions");
 const { onRequest } = require("firebase-functions/v2/https");
+const { defineSecret } = require("firebase-functions/params");
 const OpenAI = require("openai");
 require("dotenv").config();
+
+// Bound on the function below. .value() is only valid during a request.
+const OPENAI_API_KEY = defineSecret("OPENAI_API_KEY");
 
 // -------- Firebase Admin init --------
 
@@ -103,28 +106,30 @@ app.post("/admin/reload-candidates", async (req, res) => {
 });
 
 // ----- OpenAI client -----
-let openaiApiKey = process.env.OPENAI_API_KEY || process.env.OPENAI_KEY;
+// Created on the first request. Secret values are not available at module load.
+let openaiClient = null;
 
-if (!openaiApiKey) {
-    const cfg = functions.config();
-    if (cfg.openai && cfg.openai.key) {
-        openaiApiKey = cfg.openai.key;
+function getOpenAIClient() {
+    if (openaiClient) {
+        return openaiClient;
     }
-}
 
-let client = null;
+    const apiKey = OPENAI_API_KEY.value();
+    if (!apiKey) {
+        console.error("No OpenAI API key found (OPENAI_API_KEY secret)");
+        return null;
+    }
 
-if (openaiApiKey) {
-    client = new OpenAI({ apiKey: openaiApiKey });
+    openaiClient = new OpenAI({ apiKey });
     console.log("OpenAI client initialized");
-} else {
-    console.error("No OpenAI API key found (neither .env nor functions config)");
+    return openaiClient;
 }
 
 // -------- /recommend --------
 
 app.post("/recommend", authGuard, async (req, res) => {
     try {
+        const client = getOpenAIClient();
         if (!client) {
             return res.status(500).json({
                 error: "OpenAI is not configured on the server",
@@ -268,6 +273,7 @@ Return ONLY JSON like:
 exports.api = onRequest(
     {
         cors: true,
+        secrets: [OPENAI_API_KEY],
     },
     app
 );
