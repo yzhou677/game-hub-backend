@@ -29,6 +29,13 @@ Do not use `functions/.env`. Deploy uploads that file as plain environment varia
 
 `.env.local` is gitignored. `firebase.json` ignores `*.local`, so it is not uploaded.
 
+## Recommendation cache
+
+`/recommend` stores a result per user in Firestore collection `recommendCache` for 7 days.
+
+Enable a Firestore TTL policy on collection group `recommendCache`, field `expireAt`.
+The function also treats `expireAt <= now` as a miss, so a slow TTL delete is safe.
+
 ## Deploy
 
 ```bash
