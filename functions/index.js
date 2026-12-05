@@ -4,7 +4,7 @@ const admin = require("firebase-admin");
 const { onRequest } = require("firebase-functions/v2/https");
 const { defineSecret } = require("firebase-functions/params");
 const OpenAI = require("openai");
-require("dotenv").config();
+require("dotenv").config({ path: ".env.local" });
 
 // Bound on the function below. .value() is only valid during a request.
 const OPENAI_API_KEY = defineSecret("OPENAI_API_KEY");
