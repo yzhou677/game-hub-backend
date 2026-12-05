@@ -9,6 +9,13 @@ require("dotenv").config({ path: ".env.local" });
 // Bound on the function below. .value() is only valid during a request.
 const OPENAI_API_KEY = defineSecret("OPENAI_API_KEY");
 
+// gpt-6-luna defaults to medium reasoning. "none" is faster and cheaper.
+// Do not send temperature: it is rejected unless effort is "none", and this call does not use it.
+const AI_MODEL = "gpt-6-luna";
+const CACHE_MAX_CHANGE = 0.2;
+const CACHE_TTL_DAYS = 7;
+const RECOMMEND_CACHE_COLLECTION = "recommendCache";
+
 // -------- Firebase Admin init --------
 
 admin.initializeApp();
@@ -125,22 +132,147 @@ function getOpenAIClient() {
     return openaiClient;
 }
 
+// -------- recommendation cache --------
+
+function normalizeFavorites(favorites) {
+    const unique = new Set();
+
+    for (const favorite of favorites) {
+        const name = String(favorite ?? "").trim().toLowerCase();
+        if (name) unique.add(name);
+    }
+
+    return [...unique].sort();
+}
+
+function favoriteChangeRatio(oldFavorites, newFavorites) {
+    const oldSet = new Set(oldFavorites);
+    const newSet = new Set(newFavorites);
+    let added = 0;
+    let removed = 0;
+
+    for (const name of newSet) {
+        if (!oldSet.has(name)) added += 1;
+    }
+    for (const name of oldSet) {
+        if (!newSet.has(name)) removed += 1;
+    }
+
+    const denominator = Math.max(oldFavorites.length, newFavorites.length);
+    if (denominator === 0) return 1;
+    return (added + removed) / denominator;
+}
+
+function timestampMillis(value) {
+    if (!value) return 0;
+    if (typeof value.toMillis === "function") return value.toMillis();
+    if (value instanceof Date) return value.getTime();
+    if (typeof value === "number") return value;
+    const parsed = Date.parse(value);
+    return Number.isNaN(parsed) ? 0 : parsed;
+}
+
+function withoutCurrentFavorites(recommendations, favorites) {
+    const favoriteNames = new Set(favorites);
+
+    return (recommendations || []).filter((game) => {
+        const name = String(game && game.name ? game.name : "").trim().toLowerCase();
+        if (!name) return true;
+        return !favoriteNames.has(name);
+    });
+}
+
+async function readRecommendCache(uid) {
+    try {
+        const snap = await db.collection(RECOMMEND_CACHE_COLLECTION).doc(uid).get();
+        if (!snap.exists) return null;
+
+        const data = snap.data() || {};
+        if (timestampMillis(data.expireAt) <= Date.now()) return null;
+        if (!Array.isArray(data.favorites) || !data.result) return null;
+
+        return data;
+    } catch (err) {
+        console.error("recommend cache read failed", err);
+        return null;
+    }
+}
+
+async function writeRecommendCache(uid, favorites, result) {
+    try {
+        const createdAt = admin.firestore.Timestamp.now();
+        const expireAt = admin.firestore.Timestamp.fromMillis(
+            createdAt.toMillis() + CACHE_TTL_DAYS * 24 * 60 * 60 * 1000
+        );
+
+        await db.collection(RECOMMEND_CACHE_COLLECTION).doc(uid).set({
+            favorites,
+            result,
+            createdAt,
+            expireAt,
+        });
+    } catch (err) {
+        console.error("recommend cache write failed", err);
+    }
+}
+
+function logRecommend({ uid, cache, changeRatio, openaiMs }) {
+    console.log("recommend", JSON.stringify({
+        uid,
+        cache,
+        changeRatio,
+        openaiMs,
+    }));
+}
+
 // -------- /recommend --------
 
 app.post("/recommend", authGuard, async (req, res) => {
-    try {
-        const client = getOpenAIClient();
-        if (!client) {
-            return res.status(500).json({
-                error: "OpenAI is not configured on the server",
-            });
-        }
+    let logged = false;
+    let uid = null;
+    let changeRatio = null;
+    let openaiMs = 0;
 
+    try {
         const { favorites } = req.body;
 
         if (!Array.isArray(favorites) || favorites.length === 0) {
             return res.status(400).json({
                 error: "favorites must be a non-empty array",
+            });
+        }
+
+        uid = req.user && req.user.uid;
+        const normalizedFavorites = normalizeFavorites(favorites);
+
+        if (uid) {
+            const cached = await readRecommendCache(uid);
+            if (cached) {
+                changeRatio = favoriteChangeRatio(cached.favorites, normalizedFavorites);
+                if (changeRatio <= CACHE_MAX_CHANGE) {
+                    const kept = withoutCurrentFavorites(
+                        cached.result.recommendations,
+                        normalizedFavorites
+                    );
+                    if (kept.length === 8) {
+                        logRecommend({ uid, cache: "hit", changeRatio, openaiMs: 0 });
+                        logged = true;
+                        return res.json({
+                            summary: cached.result.summary,
+                            recommendations: kept,
+                            cached: true,
+                        });
+                    }
+                }
+            }
+        }
+
+        const client = getOpenAIClient();
+        if (!client) {
+            logRecommend({ uid, cache: "miss", changeRatio, openaiMs: 0 });
+            logged = true;
+            return res.status(500).json({
+                error: "OpenAI is not configured on the server",
             });
         }
 
@@ -203,44 +335,54 @@ Return ONLY JSON like:
 }
 `;
 
-        const response = await client.responses.create({
-            model: "gpt-4.1-mini",
-            input: prompt,
-            text: {
-                format: {
-                    type: "json_schema",
-                    name: "game_recommendations",
-                    strict: true,
-                    schema: {
-                        type: "object",
-                        properties: {
-                            summary: {
-                                type: "string"
-                            },
-                            recommendations: {
-                                type: "array",
-                                minItems: 8,
-                                maxItems: 8,
-                                items: {
-                                    type: "object",
-                                    properties: {
-                                        index: {
-                                            type: "integer",
-                                            enum: validIndexes
+        const openaiStarted = Date.now();
+        let response;
+        try {
+            response = await client.responses.create({
+                model: AI_MODEL,
+                reasoning: { effort: "none" },
+                input: prompt,
+                text: {
+                    format: {
+                        type: "json_schema",
+                        name: "game_recommendations",
+                        strict: true,
+                        schema: {
+                            type: "object",
+                            properties: {
+                                summary: {
+                                    type: "string"
+                                },
+                                recommendations: {
+                                    type: "array",
+                                    minItems: 8,
+                                    maxItems: 8,
+                                    items: {
+                                        type: "object",
+                                        properties: {
+                                            index: {
+                                                type: "integer",
+                                                enum: validIndexes
+                                            },
+                                            reason: { type: "string" }
                                         },
-                                        reason: { type: "string" }
-                                    },
-                                    required: ["index", "reason"],
-                                    additionalProperties: false
+                                        required: ["index", "reason"],
+                                        additionalProperties: false
+                                    }
                                 }
-                            }
-                        },
-                        required: ["summary", "recommendations"],
-                        additionalProperties: false
+                            },
+                            required: ["summary", "recommendations"],
+                            additionalProperties: false
+                        }
                     }
                 }
-            }
-        });
+            });
+        } catch (err) {
+            openaiMs = Date.now() - openaiStarted;
+            throw err;
+        }
+
+        openaiMs = Date.now() - openaiStarted;
 
         const llmResult = JSON.parse(response.output_text);
 
@@ -255,12 +397,27 @@ Return ONLY JSON like:
             };
         });
 
-        res.json({
+        const result = {
             summary: llmResult.summary,
-            recommendations: finalResult
+            recommendations: finalResult,
+        };
+
+        if (uid) {
+            await writeRecommendCache(uid, normalizedFavorites, result);
+        }
+
+        logRecommend({ uid, cache: "miss", changeRatio, openaiMs });
+        logged = true;
+
+        res.json({
+            ...result,
+            cached: false,
         });
 
     } catch (err) {
+        if (!logged) {
+            logRecommend({ uid, cache: "miss", changeRatio, openaiMs });
+        }
         console.error("FULL ERROR:", err);
         return res.status(500).json({
             error: err.message || err.toString()
