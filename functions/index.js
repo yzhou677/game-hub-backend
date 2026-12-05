@@ -15,12 +15,50 @@ const AI_MODEL = "gpt-6-luna";
 const CACHE_MAX_CHANGE = 0.2;
 const CACHE_TTL_DAYS = 7;
 const RECOMMEND_CACHE_COLLECTION = "recommendCache";
+const AI_TIMEOUT_MS = 6000;
+const AI_MAX_RETRIES = 1;
+const AI_RETRY_DELAY_MS = 300;
+const AI_TOTAL_BUDGET_MS = 10000;
+
+const QUOTA_CODES = new Set([
+    "insufficient_quota",
+    "credit_balance_exhausted",
+    "project_spend_limit_exceeded",
+]);
+
+const AI_UNAVAILABLE_MESSAGE = "Recommendations are temporarily unavailable.";
+const CANDIDATES_UNAVAILABLE_MESSAGE = "Game candidates are temporarily unavailable.";
 
 // -------- Firebase Admin init --------
 
 admin.initializeApp();
 
 const db = admin.firestore();
+
+// -------- errors --------
+
+function sendError(res, status, code, message, extra) {
+    const error = { code, message };
+    if (extra && extra.reason) {
+        error.reason = extra.reason;
+    }
+    return res.status(status).json({ error });
+}
+
+function logRequestError({ uid, code, reason, openaiStatus, openaiCode, attempts, totalMs, err }) {
+    console.error("request error", JSON.stringify({
+        uid: uid || null,
+        code,
+        reason: reason || null,
+        openaiStatus: openaiStatus ?? null,
+        openaiCode: openaiCode || null,
+        attempts: attempts ?? 0,
+        totalMs: totalMs ?? null,
+    }));
+    if (err) {
+        console.error(err);
+    }
+}
 
 // -------- auth middleware --------
 
@@ -30,21 +68,23 @@ async function authGuard(req, res, next) {
         const match = authHeader.match(/^Bearer (.+)$/);
 
         if (!match) {
-            return res.status(401).json({ error: "Missing Authorization header" });
+            logRequestError({ code: "UNAUTHENTICATED" });
+            return sendError(res, 401, "UNAUTHENTICATED", "Authentication is required.");
         }
 
         const idToken = match[1];
         const decoded = await admin.auth().verifyIdToken(idToken);
 
         if (decoded.email !== "yzhou677@gmail.com") {
-            return res.status(403).json({ error: "Not allowed" });
+            logRequestError({ uid: decoded.uid, code: "FORBIDDEN" });
+            return sendError(res, 403, "FORBIDDEN", "You do not have access.");
         }
 
         req.user = decoded;
         next();
     } catch (err) {
-        console.error("Auth error", err);
-        return res.status(401).json({ error: "Invalid or expired token" });
+        logRequestError({ code: "UNAUTHENTICATED", err });
+        return sendError(res, 401, "UNAUTHENTICATED", "Authentication is required.");
     }
 }
 
@@ -107,8 +147,8 @@ app.post("/admin/reload-candidates", async (req, res) => {
         await loadCandidateGames(true);
         res.json({ ok: true });
     } catch (err) {
-        console.error("Failed to reload candidates:", err);
-        res.status(500).json({ error: "Failed to reload candidates" });
+        logRequestError({ code: "CANDIDATES_UNAVAILABLE", err });
+        sendError(res, 503, "CANDIDATES_UNAVAILABLE", CANDIDATES_UNAVAILABLE_MESSAGE);
     }
 });
 
@@ -127,7 +167,11 @@ function getOpenAIClient() {
         return null;
     }
 
-    openaiClient = new OpenAI({ apiKey });
+    openaiClient = new OpenAI({
+        apiKey,
+        maxRetries: 0,
+        timeout: AI_TIMEOUT_MS,
+    });
     console.log("OpenAI client initialized");
     return openaiClient;
 }
@@ -225,25 +269,170 @@ function logRecommend({ uid, cache, changeRatio, openaiMs }) {
     }));
 }
 
+// -------- OpenAI calls --------
+
+function sleep(ms) {
+    return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function openaiErrorFields(err) {
+    const nested = err && err.error && typeof err.error === "object" ? err.error : null;
+    const status = err && Number.isInteger(err.status) ? err.status : null;
+    const code = (err && typeof err.code === "string" && err.code)
+        || (nested && typeof nested.code === "string" && nested.code)
+        || null;
+    const type = (err && typeof err.type === "string" && err.type)
+        || (nested && typeof nested.type === "string" && nested.type)
+        || null;
+    return { status, code, type };
+}
+
+function isQuotaError(fields) {
+    return QUOTA_CODES.has(fields.code) || QUOTA_CODES.has(fields.type);
+}
+
+function isTimeoutError(err) {
+    return err instanceof OpenAI.APIConnectionTimeoutError
+        || (err && err.name === "APIConnectionTimeoutError");
+}
+
+function isConnectionError(err) {
+    return !isTimeoutError(err) && (
+        err instanceof OpenAI.APIConnectionError
+        || (err && err.name === "APIConnectionError")
+    );
+}
+
+function classifyAIError(err) {
+    const fields = openaiErrorFields(err);
+    if (isQuotaError(fields)) {
+        return { reason: "quota", retry: false };
+    }
+    if (isTimeoutError(err)) {
+        return { reason: "timeout", retry: true };
+    }
+    if (isConnectionError(err)) {
+        return { reason: "upstream", retry: true };
+    }
+    if (fields.status === 401 || fields.status === 403) {
+        return { reason: "auth", retry: false };
+    }
+    if (fields.status === 400) {
+        return { reason: "upstream", retry: false };
+    }
+    if (fields.status === 429) {
+        return { reason: "rate_limit", retry: true };
+    }
+    if (fields.status !== null && fields.status >= 500) {
+        return { reason: "upstream", retry: true };
+    }
+    return { reason: "upstream", retry: false };
+}
+
+function responseIsUnusable(response) {
+    if (!response || typeof response !== "object") return true;
+    if (response.error) return true;
+    if (response.status && response.status !== "completed") return true;
+    if (typeof response.output_text !== "string" || !response.output_text.trim()) return true;
+
+    const output = Array.isArray(response.output) ? response.output : [];
+    for (const item of output) {
+        if (!item || typeof item !== "object") continue;
+        if (item.type === "refusal") return true;
+        if (!Array.isArray(item.content)) continue;
+        for (const part of item.content) {
+            if (part && part.type === "refusal") return true;
+        }
+    }
+    return false;
+}
+
+function mapRecommendations(recommendations, pool) {
+    const seen = new Set();
+    const games = [];
+
+    for (const item of recommendations || []) {
+        const game = pool[item && item.index];
+        if (!game || typeof game !== "object") continue;
+
+        const hasId = game.id !== null && game.id !== undefined && game.id !== "";
+        const name = String(game.name || "").trim();
+        if (!hasId && !name) continue;
+
+        const key = hasId ? `id:${game.id}` : `name:${name.toLowerCase()}`;
+        if (seen.has(key)) continue;
+        seen.add(key);
+        games.push({ ...game, reason: item.reason });
+    }
+
+    return games;
+}
+
+async function createModelResponse(client, body) {
+    const started = Date.now();
+    let attempts = 0;
+    let lastError = null;
+
+    while (true) {
+        const elapsed = Date.now() - started;
+        if (attempts > 0 && AI_TOTAL_BUDGET_MS - elapsed <= AI_RETRY_DELAY_MS) {
+            break;
+        }
+        if (attempts > 0) {
+            await sleep(AI_RETRY_DELAY_MS);
+        }
+
+        const budgetLeft = AI_TOTAL_BUDGET_MS - (Date.now() - started);
+        if (budgetLeft <= 0) break;
+
+        attempts += 1;
+        try {
+            const response = await client.responses.create(body, {
+                timeout: Math.min(AI_TIMEOUT_MS, budgetLeft),
+                maxRetries: 0,
+            });
+            return {
+                response,
+                attempts,
+                totalMs: Date.now() - started,
+            };
+        } catch (err) {
+            lastError = err;
+            const decision = classifyAIError(err);
+            const retriesLeft = AI_MAX_RETRIES - (attempts - 1);
+            if (!decision.retry || retriesLeft <= 0) {
+                err.aiAttempts = attempts;
+                err.aiTotalMs = Date.now() - started;
+                throw err;
+            }
+        }
+    }
+
+    const err = lastError || new OpenAI.APIConnectionTimeoutError();
+    err.aiAttempts = attempts;
+    err.aiTotalMs = Date.now() - started;
+    throw err;
+}
+
 // -------- /recommend --------
 
 app.post("/recommend", authGuard, async (req, res) => {
-    let logged = false;
+    const requestStarted = Date.now();
     let uid = null;
     let changeRatio = null;
-    let openaiMs = 0;
 
     try {
         const { favorites } = req.body;
 
-        if (!Array.isArray(favorites) || favorites.length === 0) {
-            return res.status(400).json({
-                error: "favorites must be a non-empty array",
-            });
+        if (!Array.isArray(favorites)) {
+            return sendError(res, 400, "INVALID_INPUT", "favorites must be a non-empty array of game names.");
         }
 
         uid = req.user && req.user.uid;
         const normalizedFavorites = normalizeFavorites(favorites);
+        if (normalizedFavorites.length === 0) {
+            return sendError(res, 400, "INVALID_INPUT", "favorites must be a non-empty array of game names.");
+        }
 
         if (uid) {
             const cached = await readRecommendCache(uid);
@@ -256,7 +445,6 @@ app.post("/recommend", authGuard, async (req, res) => {
                     );
                     if (kept.length === 8) {
                         logRecommend({ uid, cache: "hit", changeRatio, openaiMs: 0 });
-                        logged = true;
                         return res.json({
                             summary: cached.result.summary,
                             recommendations: kept,
@@ -269,14 +457,40 @@ app.post("/recommend", authGuard, async (req, res) => {
 
         const client = getOpenAIClient();
         if (!client) {
-            logRecommend({ uid, cache: "miss", changeRatio, openaiMs: 0 });
-            logged = true;
-            return res.status(500).json({
-                error: "OpenAI is not configured on the server",
+            logRequestError({
+                uid,
+                code: "AI_UNAVAILABLE",
+                reason: "not_configured",
+                attempts: 0,
+                totalMs: Date.now() - requestStarted,
+            });
+            return sendError(res, 503, "AI_UNAVAILABLE", AI_UNAVAILABLE_MESSAGE, {
+                reason: "not_configured",
             });
         }
 
-        const candidates = await loadCandidateGames();
+        let candidates;
+        try {
+            candidates = await loadCandidateGames();
+        } catch (err) {
+            logRequestError({
+                uid,
+                code: "CANDIDATES_UNAVAILABLE",
+                attempts: 0,
+                totalMs: Date.now() - requestStarted,
+                err,
+            });
+            return sendError(res, 503, "CANDIDATES_UNAVAILABLE", CANDIDATES_UNAVAILABLE_MESSAGE);
+        }
+        if (!Array.isArray(candidates) || candidates.length === 0) {
+            logRequestError({
+                uid,
+                code: "CANDIDATES_UNAVAILABLE",
+                attempts: 0,
+                totalMs: Date.now() - requestStarted,
+            });
+            return sendError(res, 503, "CANDIDATES_UNAVAILABLE", CANDIDATES_UNAVAILABLE_MESSAGE);
+        }
 
         // Genre filtering based on favorites
         const genreFiltered = filterByGenre(candidates, favorites);
@@ -335,10 +549,11 @@ Return ONLY JSON like:
 }
 `;
 
-        const openaiStarted = Date.now();
         let response;
+        let attempts = 0;
+        let openaiMs = 0;
         try {
-            response = await client.responses.create({
+            const created = await createModelResponse(client, {
                 model: AI_MODEL,
                 reasoning: { effort: "none" },
                 input: prompt,
@@ -377,25 +592,70 @@ Return ONLY JSON like:
                     }
                 }
             });
+            response = created.response;
+            attempts = created.attempts;
+            openaiMs = created.totalMs;
         } catch (err) {
-            openaiMs = Date.now() - openaiStarted;
-            throw err;
+            const decision = classifyAIError(err);
+            const fields = openaiErrorFields(err);
+            logRequestError({
+                uid,
+                code: "AI_UNAVAILABLE",
+                reason: decision.reason,
+                openaiStatus: fields.status,
+                openaiCode: fields.code,
+                attempts: err.aiAttempts ?? attempts,
+                totalMs: err.aiTotalMs ?? (Date.now() - requestStarted),
+                err,
+            });
+            return sendError(res, 503, "AI_UNAVAILABLE", AI_UNAVAILABLE_MESSAGE, {
+                reason: decision.reason,
+            });
         }
 
-        openaiMs = Date.now() - openaiStarted;
+        if (responseIsUnusable(response)) {
+            logRequestError({
+                uid,
+                code: "AI_UNAVAILABLE",
+                reason: "bad_output",
+                attempts,
+                totalMs: openaiMs,
+            });
+            return sendError(res, 503, "AI_UNAVAILABLE", AI_UNAVAILABLE_MESSAGE, {
+                reason: "bad_output",
+            });
+        }
 
-        const llmResult = JSON.parse(response.output_text);
+        let llmResult;
+        try {
+            llmResult = JSON.parse(response.output_text);
+        } catch (err) {
+            logRequestError({
+                uid,
+                code: "AI_UNAVAILABLE",
+                reason: "bad_output",
+                attempts,
+                totalMs: openaiMs,
+                err,
+            });
+            return sendError(res, 503, "AI_UNAVAILABLE", AI_UNAVAILABLE_MESSAGE, {
+                reason: "bad_output",
+            });
+        }
 
-        const finalResult = llmResult.recommendations.map((r) => {
-            const game = pool[r.index];
-            if (!game) {
-                return { id: null, name: null, reason: r.reason };
-            }
-            return {
-                ...game,
-                reason: r.reason
-            };
-        });
+        const finalResult = mapRecommendations(llmResult && llmResult.recommendations, pool);
+        if (finalResult.length < 8) {
+            logRequestError({
+                uid,
+                code: "AI_UNAVAILABLE",
+                reason: "bad_output",
+                attempts,
+                totalMs: openaiMs,
+            });
+            return sendError(res, 503, "AI_UNAVAILABLE", AI_UNAVAILABLE_MESSAGE, {
+                reason: "bad_output",
+            });
+        }
 
         const result = {
             summary: llmResult.summary,
@@ -407,7 +667,6 @@ Return ONLY JSON like:
         }
 
         logRecommend({ uid, cache: "miss", changeRatio, openaiMs });
-        logged = true;
 
         res.json({
             ...result,
@@ -415,14 +674,41 @@ Return ONLY JSON like:
         });
 
     } catch (err) {
-        if (!logged) {
-            logRecommend({ uid, cache: "miss", changeRatio, openaiMs });
-        }
-        console.error("FULL ERROR:", err);
-        return res.status(500).json({
-            error: err.message || err.toString()
+        logRequestError({
+            uid,
+            code: "INTERNAL",
+            attempts: 0,
+            totalMs: Date.now() - requestStarted,
+            err,
         });
+        return sendError(res, 500, "INTERNAL", "Something went wrong.");
     }
+});
+
+app.use((req, res) => {
+    logRequestError({
+        uid: req.user && req.user.uid,
+        code: "NOT_FOUND",
+    });
+    sendError(res, 404, "NOT_FOUND", "Not found.");
+});
+
+app.use((err, req, res, next) => {
+    const invalidJson = err && err.type === "entity.parse.failed";
+    logRequestError({
+        uid: req.user && req.user.uid,
+        code: invalidJson ? "INVALID_INPUT" : "INTERNAL",
+        err,
+    });
+    if (res.headersSent) {
+        next(err);
+        return;
+    }
+    if (invalidJson) {
+        sendError(res, 400, "INVALID_INPUT", "Request body must be valid JSON.");
+        return;
+    }
+    sendError(res, 500, "INTERNAL", "Something went wrong.");
 });
 
 // -------- Export HTTPS function --------
