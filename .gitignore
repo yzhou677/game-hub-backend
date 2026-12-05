@@ -146,5 +146,7 @@ firebase-debug.log
 .service-account.json
 
 functions/.env
+functions/.env.local
+*.local
 functions/service-account.json
 functions/node_modules/
