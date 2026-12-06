@@ -189,6 +189,27 @@ function serializeRawgGame(raw) {
     };
 }
 
+function rawgError(page, detail) {
+    const err = new Error(`rawg_failed ${detail} page=${page}`);
+    err.rawgDetail = detail;
+    err.rawgPage = page;
+    return err;
+}
+
+// Classify from error names only. Messages and URLs can contain the API key.
+function rawgTransportDetail(err) {
+    let current = err;
+    for (let depth = 0; current && depth < 4; depth += 1) {
+        const name = String(current.name || "");
+        const code = String(current.code || "");
+        if (/timeout|abort/i.test(name) || /timeout|abort/i.test(code)) {
+            return "timeout";
+        }
+        current = current.cause;
+    }
+    return "network";
+}
+
 async function fetchRawgPage(apiKey, page) {
     const url = new URL("https://api.rawg.io/api/games");
     url.searchParams.set("key", apiKey);
@@ -196,16 +217,27 @@ async function fetchRawgPage(apiKey, page) {
     url.searchParams.set("page_size", String(RAWG_PAGE_SIZE));
     url.searchParams.set("ordering", RAWG_ORDERING);
 
-    const response = await fetch(url, {
-        signal: AbortSignal.timeout(RAWG_TIMEOUT_MS),
-    });
-    if (!response.ok) {
-        throw new Error(`RAWG HTTP ${response.status}`);
+    let response;
+    try {
+        response = await fetch(url, {
+            signal: AbortSignal.timeout(RAWG_TIMEOUT_MS),
+        });
+    } catch (err) {
+        throw rawgError(page, rawgTransportDetail(err));
     }
 
-    const body = await response.json();
+    if (!response.ok) {
+        throw rawgError(page, `status=${response.status}`);
+    }
+
+    let body;
+    try {
+        body = await response.json();
+    } catch {
+        throw rawgError(page, "network");
+    }
     if (!body || !Array.isArray(body.results)) {
-        throw new Error("RAWG response missing results");
+        throw rawgError(page, "network");
     }
     return body.results;
 }
@@ -279,23 +311,28 @@ async function replaceCandidatePool(games, version) {
 
 async function refreshCandidatePool() {
     const started = Date.now();
-    const apiKey = RAWG_API_KEY.value();
+    const apiKey = String(RAWG_API_KEY.value() || "").trim();
     if (!apiKey) {
-        console.error("candidates refresh skipped count=0 reason=no_key");
-        return;
+        const message = "candidates refresh skipped count=0 reason=no_key";
+        console.error(message);
+        throw new Error(message);
     }
 
     let games;
     try {
         games = await fetchTopGames(apiKey);
     } catch (err) {
-        console.error("candidates refresh skipped count=0 reason=rawg_failed");
-        return;
+        const detail = err && err.rawgDetail ? err.rawgDetail : "network";
+        const page = err && Number.isInteger(err.rawgPage) ? err.rawgPage : 1;
+        const message = `candidates refresh skipped count=0 reason=rawg_failed ${detail} page=${page}`;
+        console.error(message);
+        throw new Error(message);
     }
 
     if (games.length < RAWG_MIN_COUNT) {
-        console.error(`candidates refresh skipped count=${games.length} reason=too_few`);
-        return;
+        const message = `candidates refresh skipped count=${games.length} reason=too_few`;
+        console.error(message);
+        throw new Error(message);
     }
 
     const serialized = games.map(serializeRawgGame);

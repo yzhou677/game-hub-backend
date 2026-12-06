@@ -38,7 +38,11 @@ Do not use `functions/.env`. Deploy uploads that file as plain environment varia
 `refreshCandidates` runs every Monday at 03:00 `America/Chicago`.
 It rewrites `rawgTopGames` (200 games, RAWG `ordering=-added`), then sets `meta/candidates`.
 
-If RAWG fails or returns fewer than 100 games, it logs and writes nothing.
+If there is no key, RAWG fails, or fewer than 100 games come back, it logs, writes nothing, and throws.
+Cloud Scheduler then marks that run Failed.
+
+A RAWG failure log looks like `reason=rawg_failed status=401 page=1`, or `timeout` / `network` plus the page.
+The log never includes the request URL, because the URL contains the key.
 
 After deploy, open Cloud Scheduler and Force run the job `firebase-schedule-refreshCandidates-us-central1`.
 
