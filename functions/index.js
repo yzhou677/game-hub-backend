@@ -1,13 +1,21 @@
+const fs = require("fs");
+const path = require("path");
 const cors = require("cors");
 const express = require("express");
 const admin = require("firebase-admin");
+const { FieldValue, Timestamp } = require("firebase-admin/firestore");
 const { onRequest } = require("firebase-functions/v2/https");
+const { onSchedule } = require("firebase-functions/v2/scheduler");
 const { defineSecret } = require("firebase-functions/params");
 const OpenAI = require("openai");
-require("dotenv").config({ path: ".env.local" });
+require("dotenv").config({
+    path: path.join(__dirname, ".env.local"),
+    quiet: true,
+});
 
-// Bound on the function below. .value() is only valid during a request.
+// Bound on the functions below. .value() is only valid during a request.
 const OPENAI_API_KEY = defineSecret("OPENAI_API_KEY");
+const RAWG_API_KEY = defineSecret("RAWG_API_KEY");
 
 // gpt-6-luna defaults to medium reasoning. "none" is faster and cheaper.
 // Do not send temperature: it is rejected unless effort is "none", and this call does not use it.
@@ -28,6 +36,14 @@ const QUOTA_CODES = new Set([
 
 const AI_UNAVAILABLE_MESSAGE = "Recommendations are temporarily unavailable.";
 const CANDIDATES_UNAVAILABLE_MESSAGE = "Game candidates are temporarily unavailable.";
+
+const CANDIDATES_COLLECTION = "rawgTopGames";
+const BATCH_LIMIT = 500;
+const RAWG_PAGE_SIZE = 40;
+const RAWG_TARGET_COUNT = 200;
+const RAWG_MIN_COUNT = 100;
+const RAWG_ORDERING = "-added";
+const RAWG_TIMEOUT_MS = 20000;
 
 // -------- Firebase Admin init --------
 
@@ -89,24 +105,228 @@ async function authGuard(req, res, next) {
 }
 
 // -------- Candidate games cache --------
+// Pool stays in memory until meta/candidates.version changes.
+// Each /recommend reads that one doc, then re-reads rawgTopGames only on a new version.
 
 let cachedGames = null;
-let cachedAt = 0;
-const CACHE_TTL_MS = 10 * 60 * 1000;
+let cachedVersion;
 
-async function loadCandidateGames(force = false) {
-    const now = Date.now();
+function candidatesMetaRef() {
+    return db.collection("meta").doc("candidates");
+}
 
-    if (!force && cachedGames && now - cachedAt < CACHE_TTL_MS) {
+async function readCandidatesMeta() {
+    try {
+        const snap = await candidatesMetaRef().get();
+        const raw = snap.exists ? snap.get("version") : null;
+        const version = typeof raw === "string" && raw ? raw : null;
+        console.log(`candidates meta version=${version || "none"}`);
+        return { version };
+    } catch (err) {
+        console.error("candidates meta read failed");
+        if (cachedGames && cachedGames.length) {
+            return { version: cachedVersion ?? null, fallback: true };
+        }
+        throw err;
+    }
+}
+
+async function loadCandidateGames(meta) {
+    if (meta.fallback) {
+        console.log(`candidates memory version=${cachedVersion || "none"}`);
         return cachedGames;
     }
 
-    const snapshot = await db.collection("rawgTopGames").get();
-    cachedGames = snapshot.docs.map((doc) => doc.data());
+    if (cachedGames && cachedGames.length && cachedVersion === meta.version) {
+        console.log(`candidates memory version=${meta.version || "none"}`);
+        return cachedGames;
+    }
 
-    cachedAt = now;
-    console.log(`Loaded ${cachedGames.length} candidate games (force = ${force})`);
-    return cachedGames;
+    const started = Date.now();
+    const snapshot = await db.collection(CANDIDATES_COLLECTION).get();
+    const games = snapshot.docs.map((doc) => doc.data());
+    cachedGames = games;
+    cachedVersion = meta.version;
+    console.log(
+        `candidates loaded count=${games.length} ms=${Date.now() - started} version=${meta.version || "none"}`
+    );
+    return games;
+}
+
+function serializeRawgGame(raw) {
+    const list = (items, mapItem) => (Array.isArray(items) ? items.map(mapItem) : []);
+
+    return {
+        id: raw.id,
+        slug: raw.slug ?? null,
+        name: raw.name ?? null,
+        background_image: raw.background_image ?? null,
+        rating: raw.rating ?? null,
+        metacritic: raw.metacritic ?? null,
+        released: raw.released ?? null,
+        added: raw.added ?? null,
+        genres: list(raw.genres, (genre) => ({
+            id: genre?.id ?? null,
+            name: genre?.name ?? null,
+        })),
+        publishers: list(raw.publishers, (publisher) => ({
+            id: publisher?.id ?? null,
+            name: publisher?.name ?? null,
+        })),
+        parent_platforms: list(raw.parent_platforms, (entry) => ({
+            platform: {
+                id: entry?.platform?.id ?? null,
+                name: entry?.platform?.name ?? null,
+                slug: entry?.platform?.slug ?? null,
+            },
+        })),
+        tags: list(raw.tags, (tag) => ({
+            id: tag?.id ?? null,
+            name: tag?.name ?? null,
+            slug: tag?.slug ?? null,
+        })),
+        updatedAt: FieldValue.serverTimestamp(),
+        batchMonth: new Date().toISOString().slice(0, 7),
+    };
+}
+
+async function fetchRawgPage(apiKey, page) {
+    const url = new URL("https://api.rawg.io/api/games");
+    url.searchParams.set("key", apiKey);
+    url.searchParams.set("page", String(page));
+    url.searchParams.set("page_size", String(RAWG_PAGE_SIZE));
+    url.searchParams.set("ordering", RAWG_ORDERING);
+
+    const response = await fetch(url, {
+        signal: AbortSignal.timeout(RAWG_TIMEOUT_MS),
+    });
+    if (!response.ok) {
+        throw new Error(`RAWG HTTP ${response.status}`);
+    }
+
+    const body = await response.json();
+    if (!body || !Array.isArray(body.results)) {
+        throw new Error("RAWG response missing results");
+    }
+    return body.results;
+}
+
+async function fetchTopGames(apiKey) {
+    const games = [];
+    const seen = new Set();
+    const maxPages = Math.ceil(RAWG_TARGET_COUNT / RAWG_PAGE_SIZE);
+
+    for (let page = 1; page <= maxPages; page += 1) {
+        const results = await fetchRawgPage(apiKey, page);
+        if (results.length === 0) break;
+
+        for (const game of results) {
+            if (!game || game.id == null || seen.has(game.id)) continue;
+            seen.add(game.id);
+            games.push(game);
+            if (games.length >= RAWG_TARGET_COUNT) return games;
+        }
+
+        if (results.length < RAWG_PAGE_SIZE) break;
+    }
+
+    return games;
+}
+
+async function commitOps(ops) {
+    for (let index = 0; index < ops.length; index += BATCH_LIMIT) {
+        const batch = db.batch();
+        for (const apply of ops.slice(index, index + BATCH_LIMIT)) {
+            apply(batch);
+        }
+        await batch.commit();
+    }
+}
+
+async function replaceCandidatePool(games, version) {
+    const collection = db.collection(CANDIDATES_COLLECTION);
+    const existing = await collection.select("id").get();
+    const nextIds = new Set(games.map((game) => String(game.id)));
+
+    const sets = games.map((game) => (batch) => {
+        batch.set(collection.doc(String(game.id)), game);
+    });
+    const deletes = [];
+    for (const doc of existing.docs) {
+        if (!nextIds.has(doc.id)) {
+            deletes.push((batch) => batch.delete(doc.ref));
+        }
+    }
+
+    const meta = (batch) => {
+        batch.set(candidatesMetaRef(), {
+            version,
+            count: games.length,
+            updatedAt: FieldValue.serverTimestamp(),
+        });
+    };
+
+    // Sets, then deletes, then meta. One batch commits all of them or none.
+    const gameOps = [...sets, ...deletes];
+    if (gameOps.length + 1 <= BATCH_LIMIT) {
+        await commitOps([...gameOps, meta]);
+        return;
+    }
+
+    await commitOps(sets);
+    await commitOps(deletes);
+    await commitOps([meta]);
+}
+
+function localEnvValue(name) {
+    const fromEnv = process.env[name];
+    if (fromEnv) return fromEnv;
+
+    try {
+        const text = fs.readFileSync(path.join(__dirname, ".env.local"), "utf8");
+        const match = text.match(new RegExp(`^${name}=(.*)$`, "m"));
+        if (!match) return "";
+        let value = match[1].trim();
+        if (
+            (value.startsWith("\"") && value.endsWith("\""))
+            || (value.startsWith("'") && value.endsWith("'"))
+        ) {
+            value = value.slice(1, -1);
+        }
+        return value;
+    } catch (err) {
+        return "";
+    }
+}
+
+async function refreshCandidatePool() {
+    const started = Date.now();
+    // The emulator can leave a missing secret as an empty env var, which hides .env.local.
+    const apiKey = RAWG_API_KEY.value() || localEnvValue("RAWG_API_KEY");
+    if (!apiKey) {
+        console.error("candidates refresh skipped count=0 reason=no_key");
+        return;
+    }
+
+    let games;
+    try {
+        games = await fetchTopGames(apiKey);
+    } catch (err) {
+        console.error("candidates refresh skipped count=0 reason=rawg_failed");
+        return;
+    }
+
+    if (games.length < RAWG_MIN_COUNT) {
+        console.error(`candidates refresh skipped count=${games.length} reason=too_few`);
+        return;
+    }
+
+    const serialized = games.map(serializeRawgGame);
+    const version = new Date().toISOString();
+    await replaceCandidatePool(serialized, version);
+    console.log(
+        `candidates refreshed count=${serialized.length} ms=${Date.now() - started} version=${version}`
+    );
 }
 
 // -------- genre filter --------
@@ -140,16 +360,6 @@ app.use(express.json());
 
 app.get("/status", (req, res) => {
     res.json({ status: "ok" });
-});
-
-app.post("/admin/reload-candidates", async (req, res) => {
-    try {
-        await loadCandidateGames(true);
-        res.json({ ok: true });
-    } catch (err) {
-        logRequestError({ code: "CANDIDATES_UNAVAILABLE", err });
-        sendError(res, 503, "CANDIDATES_UNAVAILABLE", CANDIDATES_UNAVAILABLE_MESSAGE);
-    }
 });
 
 // ----- OpenAI client -----
@@ -242,16 +452,17 @@ async function readRecommendCache(uid) {
     }
 }
 
-async function writeRecommendCache(uid, favorites, result) {
+async function writeRecommendCache(uid, favorites, result, candidatesVersion) {
     try {
-        const createdAt = admin.firestore.Timestamp.now();
-        const expireAt = admin.firestore.Timestamp.fromMillis(
+        const createdAt = Timestamp.now();
+        const expireAt = Timestamp.fromMillis(
             createdAt.toMillis() + CACHE_TTL_DAYS * 24 * 60 * 60 * 1000
         );
 
         await db.collection(RECOMMEND_CACHE_COLLECTION).doc(uid).set({
             favorites,
             result,
+            candidatesVersion: candidatesVersion ?? null,
             createdAt,
             expireAt,
         });
@@ -434,9 +645,23 @@ app.post("/recommend", authGuard, async (req, res) => {
             return sendError(res, 400, "INVALID_INPUT", "favorites must be a non-empty array of game names.");
         }
 
+        let meta;
+        try {
+            meta = await readCandidatesMeta();
+        } catch (err) {
+            logRequestError({
+                uid,
+                code: "CANDIDATES_UNAVAILABLE",
+                attempts: 0,
+                totalMs: Date.now() - requestStarted,
+                err,
+            });
+            return sendError(res, 503, "CANDIDATES_UNAVAILABLE", CANDIDATES_UNAVAILABLE_MESSAGE);
+        }
+
         if (uid) {
             const cached = await readRecommendCache(uid);
-            if (cached) {
+            if (cached && cached.candidatesVersion === meta.version) {
                 changeRatio = favoriteChangeRatio(cached.favorites, normalizedFavorites);
                 if (changeRatio <= CACHE_MAX_CHANGE) {
                     const kept = withoutCurrentFavorites(
@@ -471,7 +696,7 @@ app.post("/recommend", authGuard, async (req, res) => {
 
         let candidates;
         try {
-            candidates = await loadCandidateGames();
+            candidates = await loadCandidateGames(meta);
         } catch (err) {
             logRequestError({
                 uid,
@@ -663,7 +888,7 @@ Return ONLY JSON like:
         };
 
         if (uid) {
-            await writeRecommendCache(uid, normalizedFavorites, result);
+            await writeRecommendCache(uid, normalizedFavorites, result, meta.version);
         }
 
         logRecommend({ uid, cache: "miss", changeRatio, openaiMs });
@@ -711,7 +936,26 @@ app.use((err, req, res, next) => {
     sendError(res, 500, "INTERNAL", "Something went wrong.");
 });
 
-// -------- Export HTTPS function --------
+// -------- Export functions --------
+
+exports.refreshCandidates = onSchedule(
+    {
+        schedule: "0 3 * * 1",
+        timeZone: "America/Chicago",
+        region: "us-central1",
+        timeoutSeconds: 120,
+        secrets: [RAWG_API_KEY],
+    },
+    async () => {
+        try {
+            await refreshCandidatePool();
+        } catch (err) {
+            console.error("candidates refresh failed");
+            console.error(err && err.stack ? err.stack : err);
+            throw err;
+        }
+    }
+);
 
 exports.api = onRequest(
     {
