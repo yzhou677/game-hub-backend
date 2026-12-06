@@ -1,4 +1,3 @@
-const fs = require("fs");
 const path = require("path");
 const cors = require("cors");
 const express = require("express");
@@ -278,31 +277,9 @@ async function replaceCandidatePool(games, version) {
     await commitOps([meta]);
 }
 
-function localEnvValue(name) {
-    const fromEnv = process.env[name];
-    if (fromEnv) return fromEnv;
-
-    try {
-        const text = fs.readFileSync(path.join(__dirname, ".env.local"), "utf8");
-        const match = text.match(new RegExp(`^${name}=(.*)$`, "m"));
-        if (!match) return "";
-        let value = match[1].trim();
-        if (
-            (value.startsWith("\"") && value.endsWith("\""))
-            || (value.startsWith("'") && value.endsWith("'"))
-        ) {
-            value = value.slice(1, -1);
-        }
-        return value;
-    } catch (err) {
-        return "";
-    }
-}
-
 async function refreshCandidatePool() {
     const started = Date.now();
-    // The emulator can leave a missing secret as an empty env var, which hides .env.local.
-    const apiKey = RAWG_API_KEY.value() || localEnvValue("RAWG_API_KEY");
+    const apiKey = RAWG_API_KEY.value();
     if (!apiKey) {
         console.error("candidates refresh skipped count=0 reason=no_key");
         return;
