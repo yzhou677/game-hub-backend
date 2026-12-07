@@ -35,6 +35,18 @@ const QUOTA_CODES = new Set([
 
 const AI_UNAVAILABLE_MESSAGE = "Recommendations are temporarily unavailable.";
 const CANDIDATES_UNAVAILABLE_MESSAGE = "Game candidates are temporarily unavailable.";
+const USAGE_UNAVAILABLE_MESSAGE = "Usage limits are temporarily unavailable.";
+const DAILY_LIMIT_USER_MESSAGE = "You have reached today's recommendation limit.";
+const DAILY_LIMIT_GLOBAL_MESSAGE = "Today's recommendation limit has been reached.";
+
+const MAX_FAVORITES = 50;
+const MAX_FAVORITE_LENGTH = 100;
+const USER_DAILY_LIMIT = 20;
+const GLOBAL_DAILY_LIMIT = 500;
+const USAGE_TTL_DAYS = 3;
+const USAGE_COLLECTION = "usage";
+const OWNER_EMAILS = ["yzhou677@gmail.com"];
+const CHICAGO_TZ = "America/Chicago";
 
 const CANDIDATES_COLLECTION = "rawgTopGames";
 const BATCH_LIMIT = 500;
@@ -56,6 +68,9 @@ function sendError(res, status, code, message, extra) {
     const error = { code, message };
     if (extra && extra.reason) {
         error.reason = extra.reason;
+    }
+    if (extra && extra.resetAt) {
+        error.resetAt = extra.resetAt;
     }
     return res.status(status).json({ error });
 }
@@ -89,8 +104,9 @@ async function authGuard(req, res, next) {
 
         const idToken = match[1];
         const decoded = await admin.auth().verifyIdToken(idToken);
+        const provider = decoded.firebase && decoded.firebase.sign_in_provider;
 
-        if (decoded.email !== "yzhou677@gmail.com") {
+        if (provider === "anonymous") {
             logRequestError({ uid: decoded.uid, code: "FORBIDDEN" });
             return sendError(res, 403, "FORBIDDEN", "You do not have access.");
         }
@@ -403,14 +419,23 @@ function getOpenAIClient() {
 // -------- recommendation cache --------
 
 function normalizeFavorites(favorites) {
-    const unique = new Set();
+    const seen = new Set();
+    const capped = [];
 
     for (const favorite of favorites) {
-        const name = String(favorite ?? "").trim().toLowerCase();
-        if (name) unique.add(name);
+        if (capped.length >= MAX_FAVORITES) break;
+
+        const name = String(favorite ?? "").trim().slice(0, MAX_FAVORITE_LENGTH);
+        if (!name) continue;
+
+        const key = name.toLowerCase();
+        if (seen.has(key)) continue;
+
+        seen.add(key);
+        capped.push(name);
     }
 
-    return [...unique].sort();
+    return capped;
 }
 
 function favoriteChangeRatio(oldFavorites, newFavorites) {
@@ -639,6 +664,143 @@ async function createModelResponse(client, body) {
     throw err;
 }
 
+// -------- daily usage --------
+// One Chicago day. Count only a cache miss that is about to call OpenAI.
+
+function chicagoParts(date) {
+    const fmt = new Intl.DateTimeFormat("en-US", {
+        timeZone: CHICAGO_TZ,
+        year: "numeric",
+        month: "2-digit",
+        day: "2-digit",
+        hour: "2-digit",
+        minute: "2-digit",
+        second: "2-digit",
+        hourCycle: "h23",
+    });
+    const map = {};
+    for (const part of fmt.formatToParts(date)) {
+        if (part.type !== "literal") map[part.type] = part.value;
+    }
+
+    let hour = Number(map.hour);
+    if (hour === 24) hour = 0;
+
+    return {
+        year: Number(map.year),
+        month: Number(map.month),
+        day: Number(map.day),
+        hour,
+        minute: Number(map.minute),
+        second: Number(map.second),
+    };
+}
+
+function chicagoDateString(date = new Date()) {
+    const parts = chicagoParts(date);
+    const month = String(parts.month).padStart(2, "0");
+    const day = String(parts.day).padStart(2, "0");
+    return `${parts.year}-${month}-${day}`;
+}
+
+function chicagoOffsetMs(instant) {
+    const parts = chicagoParts(instant);
+    const wallAsUtc = Date.UTC(
+        parts.year,
+        parts.month - 1,
+        parts.day,
+        parts.hour,
+        parts.minute,
+        parts.second
+    );
+    return wallAsUtc - instant.getTime();
+}
+
+function nextChicagoMidnight(now = new Date()) {
+    const parts = chicagoParts(now);
+    const nextDay = new Date(Date.UTC(parts.year, parts.month - 1, parts.day + 1));
+    const wallAsUtc = Date.UTC(
+        nextDay.getUTCFullYear(),
+        nextDay.getUTCMonth(),
+        nextDay.getUTCDate(),
+        0,
+        0,
+        0
+    );
+    let utc = wallAsUtc - chicagoOffsetMs(new Date(wallAsUtc));
+    const adjusted = wallAsUtc - chicagoOffsetMs(new Date(utc));
+    if (adjusted !== utc) utc = adjusted;
+    return new Date(utc).toISOString();
+}
+
+function isOwner(user) {
+    return Boolean(user && OWNER_EMAILS.includes(user.email));
+}
+
+function usageCount(snap) {
+    if (!snap.exists) return 0;
+    const count = Number(snap.get("count"));
+    return Number.isFinite(count) ? count : 0;
+}
+
+function usageDoc(date, key) {
+    return db.collection(USAGE_COLLECTION).doc(`${date}_${key}`);
+}
+
+async function reserveUsage(uid, owner) {
+    const date = chicagoDateString();
+    const userRef = usageDoc(date, uid);
+    const globalRef = usageDoc(date, "global");
+    const expireAt = Timestamp.fromMillis(Date.now() + USAGE_TTL_DAYS * 24 * 60 * 60 * 1000);
+
+    try {
+        return await db.runTransaction(async (tx) => {
+            const userSnap = await tx.get(userRef);
+            const globalSnap = await tx.get(globalRef);
+            const userCount = usageCount(userSnap);
+            const globalCount = usageCount(globalSnap);
+
+            if (!owner && userCount >= USER_DAILY_LIMIT) {
+                return { limited: true, code: "DAILY_LIMIT_USER", count: userCount };
+            }
+            if (globalCount >= GLOBAL_DAILY_LIMIT) {
+                return { limited: true, code: "DAILY_LIMIT_GLOBAL", count: globalCount };
+            }
+
+            tx.set(userRef, { count: userCount + 1, expireAt }, { merge: true });
+            tx.set(globalRef, { count: globalCount + 1, expireAt }, { merge: true });
+            return { limited: false, date };
+        });
+    } catch (err) {
+        return { unavailable: true, err };
+    }
+}
+
+async function releaseUsage(uid, date) {
+    const userRef = usageDoc(date, uid);
+    const globalRef = usageDoc(date, "global");
+
+    try {
+        await db.runTransaction(async (tx) => {
+            const userSnap = await tx.get(userRef);
+            const globalSnap = await tx.get(globalRef);
+
+            if (userSnap.exists) {
+                tx.update(userRef, { count: Math.max(0, usageCount(userSnap) - 1) });
+            }
+            if (globalSnap.exists) {
+                tx.update(globalRef, { count: Math.max(0, usageCount(globalSnap) - 1) });
+            }
+        });
+    } catch (err) {
+        console.error("usage release failed", JSON.stringify({
+            uid,
+            date,
+            message: err && err.message ? err.message : "unknown",
+        }));
+    }
+}
+
 // -------- /recommend --------
 
 app.post("/recommend", authGuard, async (req, res) => {
@@ -731,11 +893,11 @@ app.post("/recommend", authGuard, async (req, res) => {
             return sendError(res, 503, "CANDIDATES_UNAVAILABLE", CANDIDATES_UNAVAILABLE_MESSAGE);
         }
 
-        // Genre filtering based on favorites
-        const genreFiltered = filterByGenre(candidates, favorites);
+        // Genre filtering based on the capped favorites list
+        const genreFiltered = filterByGenre(candidates, normalizedFavorites);
 
         // Exclude favorites, but only if we still have at least 8 games left
-        const favoritesLower = favorites.map((f) => f.toLowerCase());
+        const favoritesLower = normalizedFavorites.map((f) => f.toLowerCase());
         let pool = genreFiltered.filter(
             (g) =>
                 !favoritesLower.includes(
@@ -764,7 +926,7 @@ app.post("/recommend", authGuard, async (req, res) => {
         const validIndexes = simplified.map((g) => g.index);
 
         const prompt = `
-User favorites: ${favorites.join(", ")}.
+User favorites: ${normalizedFavorites.join(", ")}.
 
 You are a game recommendation engine.
 You MUST ONLY recommend from the following candidate games array.
@@ -787,6 +949,42 @@ Return ONLY JSON like:
   ]
 }
 `;
+
+        const usage = await reserveUsage(uid, isOwner(req.user));
+        if (usage.unavailable) {
+            logRequestError({
+                uid,
+                code: "USAGE_UNAVAILABLE",
+                attempts: 0,
+                totalMs: Date.now() - requestStarted,
+                err: usage.err,
+            });
+            return sendError(res, 503, "USAGE_UNAVAILABLE", USAGE_UNAVAILABLE_MESSAGE);
+        }
+        if (usage.limited) {
+            console.log(JSON.stringify({ uid, code: usage.code, count: usage.count }));
+            const message = usage.code === "DAILY_LIMIT_USER"
+                ? DAILY_LIMIT_USER_MESSAGE
+                : DAILY_LIMIT_GLOBAL_MESSAGE;
+            return sendError(res, 429, usage.code, message, {
+                resetAt: nextChicagoMidnight(),
+            });
+        }
+
+        const rejectAI = async ({ reason, openaiStatus, openaiCode, attempts, totalMs, err }) => {
+            await releaseUsage(uid, usage.date);
+            logRequestError({
+                uid,
+                code: "AI_UNAVAILABLE",
+                reason,
+                openaiStatus,
+                openaiCode,
+                attempts,
+                totalMs,
+                err,
+            });
+            return sendError(res, 503, "AI_UNAVAILABLE", AI_UNAVAILABLE_MESSAGE, { reason });
+        };
 
         let response;
         let attempts = 0;
@@ -837,9 +1035,7 @@ Return ONLY JSON like:
         } catch (err) {
             const decision = classifyAIError(err);
             const fields = openaiErrorFields(err);
-            logRequestError({
-                uid,
-                code: "AI_UNAVAILABLE",
+            return rejectAI({
                 reason: decision.reason,
                 openaiStatus: fields.status,
                 openaiCode: fields.code,
@@ -847,21 +1043,13 @@ Return ONLY JSON like:
                 totalMs: err.aiTotalMs ?? (Date.now() - requestStarted),
                 err,
             });
-            return sendError(res, 503, "AI_UNAVAILABLE", AI_UNAVAILABLE_MESSAGE, {
-                reason: decision.reason,
-            });
         }
 
         if (responseIsUnusable(response)) {
-            logRequestError({
-                uid,
-                code: "AI_UNAVAILABLE",
+            return rejectAI({
                 reason: "bad_output",
                 attempts,
                 totalMs: openaiMs,
-            });
-            return sendError(res, 503, "AI_UNAVAILABLE", AI_UNAVAILABLE_MESSAGE, {
-                reason: "bad_output",
             });
         }
 
@@ -869,30 +1057,20 @@ Return ONLY JSON like:
         try {
             llmResult = JSON.parse(response.output_text);
         } catch (err) {
-            logRequestError({
-                uid,
-                code: "AI_UNAVAILABLE",
+            return rejectAI({
                 reason: "bad_output",
                 attempts,
                 totalMs: openaiMs,
                 err,
             });
-            return sendError(res, 503, "AI_UNAVAILABLE", AI_UNAVAILABLE_MESSAGE, {
-                reason: "bad_output",
-            });
         }
 
         const finalResult = mapRecommendations(llmResult && llmResult.recommendations, pool);
         if (finalResult.length < 8) {
-            logRequestError({
-                uid,
-                code: "AI_UNAVAILABLE",
+            return rejectAI({
                 reason: "bad_output",
                 attempts,
                 totalMs: openaiMs,
-            });
-            return sendError(res, 503, "AI_UNAVAILABLE", AI_UNAVAILABLE_MESSAGE, {
-                reason: "bad_output",
             });
         }
 
@@ -975,6 +1153,7 @@ exports.api = onRequest(
     {
         cors: true,
         secrets: [OPENAI_API_KEY],
+        maxInstances: 5,
     },
     app
 );
