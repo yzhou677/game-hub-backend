@@ -25,6 +25,7 @@ const {
     responseIsUnusable,
     mapRecommendations,
 } = require("./lib/ai-errors");
+const { selectCandidatePool } = require("./lib/genres");
 require("dotenv").config({
     path: path.join(__dirname, ".env.local"),
     quiet: true,
@@ -306,30 +307,6 @@ async function refreshCandidatePool() {
     console.log(
         `candidates refreshed count=${serialized.length} ms=${Date.now() - started} version=${version}`
     );
-}
-
-// -------- genre filter --------
-function filterByGenre(candidates, favorites) {
-    const favLower = favorites.map((f) => f.toLowerCase());
-
-    const favGames = candidates.filter((g) =>
-        favLower.includes((g.name || "").toLowerCase())
-    );
-
-    // collect genre *names* from favorite games
-    const favGenres = new Set(
-        favGames.flatMap((g) =>
-            (g.genres || []).map((gen) => gen.name)
-        )
-    );
-
-    if (!favGenres.size) return candidates;
-
-    const filtered = candidates.filter((g) =>
-        (g.genres || []).some((gen) => favGenres.has(gen.name))
-    );
-
-    return filtered.length ? filtered : candidates;
 }
 
 // -------- Express app + OpenAI client --------
@@ -640,27 +617,16 @@ app.post("/recommend", authGuard, async (req, res) => {
             return sendError(res, 503, "CANDIDATES_UNAVAILABLE", CANDIDATES_UNAVAILABLE_MESSAGE);
         }
 
-        // Genre filtering based on the capped favorites list
-        const genreFiltered = filterByGenre(candidates, normalizedFavorites);
-
-        // Exclude favorites, but only if we still have at least 8 games left
-        const favoritesLower = normalizedFavorites.map((f) => f.toLowerCase());
-        let pool = genreFiltered.filter(
-            (g) =>
-                !favoritesLower.includes(
-                    (g.name || "").toLowerCase()
-                )
+        const { pool, genreSource } = selectCandidatePool(
+            candidates,
+            normalizedFavorites,
+            req.body && req.body.topGenres
         );
-
-        // If excluding favorites leaves fewer than 8, fall back to genreFiltered
-        if (pool.length < 8) {
-            pool = genreFiltered;
-        }
-
-        // Safety: if still somehow fewer than 8, you could optionally fall back to all candidates
-        if (pool.length < 8) {
-            pool = candidates;
-        }
+        console.log(JSON.stringify({
+            uid,
+            genreSource,
+            poolSize: pool.length,
+        }));
 
         // Build simplified list for the LLM
         const simplified = pool.map((g, idx) => ({
