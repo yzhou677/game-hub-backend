@@ -56,6 +56,49 @@ Each entry includes `candidatesVersion`. A different version is a cache miss.
 Enable a Firestore TTL policy on collection group `recommendCache`, field `expireAt`.
 The function also treats `expireAt <= now` as a miss, so a slow TTL delete is safe.
 
+`/recommend` uses the first 50 favorite names.
+Each name is trimmed and cut to 100 characters.
+Empty names and case-insensitive duplicates are dropped, and request order is kept.
+
+## Access
+
+Any valid Firebase ID token can call `/recommend`.
+Anonymous sign-ins get `403 FORBIDDEN`.
+
+## Daily limits
+
+A request counts only when `/recommend` is about to call OpenAI.
+Cache hits and `400` responses do not count.
+
+The day is the `America/Chicago` date (`YYYY-MM-DD`).
+
+| Limit | Response |
+| --- | --- |
+| 20 per user | `429 DAILY_LIMIT_USER` |
+| 500 across everyone | `429 DAILY_LIMIT_GLOBAL` |
+| Usage transaction failed | `503 USAGE_UNAVAILABLE` |
+
+`yzhou677@gmail.com` skips the per-user limit.
+That account still counts toward the global limit.
+
+A `429` body is the usual `{ error: { code, message } }` plus `resetAt`.
+`resetAt` is the next `America/Chicago` midnight, as an ISO timestamp.
+
+`503 USAGE_UNAVAILABLE` means the API did not call OpenAI.
+If the request then ends in `503 AI_UNAVAILABLE`, both counters are decremented once.
+
+Counters live in Firestore collection `usage`:
+
+- `{date}_{uid}`
+- `{date}_global`
+
+Each document stores `count` and `expireAt` (`now` + 3 days).
+
+Enable a Firestore TTL policy on collection `usage`, field `expireAt`.
+
+This repo has no Firestore rules file.
+Deny client reads and writes on `usage` in the Firebase console.
+
 ## Deploy
 
 ```bash
