@@ -7,6 +7,24 @@ const { onRequest } = require("firebase-functions/v2/https");
 const { onSchedule } = require("firebase-functions/v2/scheduler");
 const { defineSecret } = require("firebase-functions/params");
 const OpenAI = require("openai");
+const {
+    normalizeFavorites,
+    favoriteChangeRatio,
+    withoutCurrentFavorites,
+} = require("./lib/favorites");
+const { chicagoDateString, nextChicagoMidnight } = require("./lib/usage-time");
+const {
+    serializeRawgGame,
+    rawgError,
+    rawgTransportDetail,
+    rawgGamesUrl,
+} = require("./lib/rawg");
+const {
+    classifyAIError,
+    openaiErrorFields,
+    responseIsUnusable,
+    mapRecommendations,
+} = require("./lib/ai-errors");
 require("dotenv").config({
     path: path.join(__dirname, ".env.local"),
     quiet: true,
@@ -27,26 +45,17 @@ const AI_MAX_RETRIES = 1;
 const AI_RETRY_DELAY_MS = 300;
 const AI_TOTAL_BUDGET_MS = 10000;
 
-const QUOTA_CODES = new Set([
-    "insufficient_quota",
-    "credit_balance_exhausted",
-    "project_spend_limit_exceeded",
-]);
-
 const AI_UNAVAILABLE_MESSAGE = "Recommendations are temporarily unavailable.";
 const CANDIDATES_UNAVAILABLE_MESSAGE = "Game candidates are temporarily unavailable.";
 const USAGE_UNAVAILABLE_MESSAGE = "Usage limits are temporarily unavailable.";
 const DAILY_LIMIT_USER_MESSAGE = "You have reached today's recommendation limit.";
 const DAILY_LIMIT_GLOBAL_MESSAGE = "Today's recommendation limit has been reached.";
 
-const MAX_FAVORITES = 50;
-const MAX_FAVORITE_LENGTH = 100;
 const USER_DAILY_LIMIT = 20;
 const GLOBAL_DAILY_LIMIT = 500;
 const USAGE_TTL_DAYS = 3;
 const USAGE_COLLECTION = "usage";
 const OWNER_EMAILS = ["yzhou677@gmail.com"];
-const CHICAGO_TZ = "America/Chicago";
 
 const CANDIDATES_COLLECTION = "rawgTopGames";
 const BATCH_LIMIT = 500;
@@ -168,70 +177,10 @@ async function loadCandidateGames(meta) {
     return games;
 }
 
-function serializeRawgGame(raw) {
-    const list = (items, mapItem) => (Array.isArray(items) ? items.map(mapItem) : []);
-
-    return {
-        id: raw.id,
-        slug: raw.slug ?? null,
-        name: raw.name ?? null,
-        background_image: raw.background_image ?? null,
-        rating: raw.rating ?? null,
-        metacritic: raw.metacritic ?? null,
-        released: raw.released ?? null,
-        added: raw.added ?? null,
-        genres: list(raw.genres, (genre) => ({
-            id: genre?.id ?? null,
-            name: genre?.name ?? null,
-        })),
-        publishers: list(raw.publishers, (publisher) => ({
-            id: publisher?.id ?? null,
-            name: publisher?.name ?? null,
-        })),
-        parent_platforms: list(raw.parent_platforms, (entry) => ({
-            platform: {
-                id: entry?.platform?.id ?? null,
-                name: entry?.platform?.name ?? null,
-                slug: entry?.platform?.slug ?? null,
-            },
-        })),
-        tags: list(raw.tags, (tag) => ({
-            id: tag?.id ?? null,
-            name: tag?.name ?? null,
-            slug: tag?.slug ?? null,
-        })),
-        updatedAt: FieldValue.serverTimestamp(),
-        batchMonth: new Date().toISOString().slice(0, 7),
-    };
-}
-
-function rawgError(page, detail) {
-    const err = new Error(`rawg_failed ${detail} page=${page}`);
-    err.rawgDetail = detail;
-    err.rawgPage = page;
-    return err;
-}
-
-// Classify from error names only. Messages and URLs can contain the API key.
-function rawgTransportDetail(err) {
-    let current = err;
-    for (let depth = 0; current && depth < 4; depth += 1) {
-        const name = String(current.name || "");
-        const code = String(current.code || "");
-        if (/timeout|abort/i.test(name) || /timeout|abort/i.test(code)) {
-            return "timeout";
-        }
-        current = current.cause;
-    }
-    return "network";
-}
-
 async function fetchRawgPage(apiKey, page) {
-    const url = new URL("https://api.rawg.io/api/games");
-    url.searchParams.set("key", apiKey);
-    url.searchParams.set("page", String(page));
-    url.searchParams.set("page_size", String(RAWG_PAGE_SIZE));
-    url.searchParams.set("ordering", RAWG_ORDERING);
+    // RAWG_API_BASE is for tests. Unset in production, so the host stays api.rawg.io.
+    const base = process.env.RAWG_API_BASE || "https://api.rawg.io";
+    const url = rawgGamesUrl(apiKey, page, RAWG_PAGE_SIZE, RAWG_ORDERING, base);
 
     let response;
     try {
@@ -407,54 +356,21 @@ function getOpenAIClient() {
         return null;
     }
 
-    openaiClient = new OpenAI({
+    const clientOptions = {
         apiKey,
         maxRetries: 0,
         timeout: AI_TIMEOUT_MS,
-    });
+    };
+    // OPENAI_BASE_URL is for tests. Unset in production, so the SDK keeps its own host.
+    if (process.env.OPENAI_BASE_URL) {
+        clientOptions.baseURL = process.env.OPENAI_BASE_URL;
+    }
+    openaiClient = new OpenAI(clientOptions);
     console.log("OpenAI client initialized");
     return openaiClient;
 }
 
 // -------- recommendation cache --------
-
-function normalizeFavorites(favorites) {
-    const seen = new Set();
-    const capped = [];
-
-    for (const favorite of favorites) {
-        if (capped.length >= MAX_FAVORITES) break;
-
-        const name = String(favorite ?? "").trim().slice(0, MAX_FAVORITE_LENGTH);
-        if (!name) continue;
-
-        const key = name.toLowerCase();
-        if (seen.has(key)) continue;
-
-        seen.add(key);
-        capped.push(name);
-    }
-
-    return capped;
-}
-
-function favoriteChangeRatio(oldFavorites, newFavorites) {
-    const oldSet = new Set(oldFavorites.map((name) => String(name).toLowerCase()));
-    const newSet = new Set(newFavorites.map((name) => String(name).toLowerCase()));
-    let added = 0;
-    let removed = 0;
-
-    for (const name of newSet) {
-        if (!oldSet.has(name)) added += 1;
-    }
-    for (const name of oldSet) {
-        if (!newSet.has(name)) removed += 1;
-    }
-
-    const denominator = Math.max(oldFavorites.length, newFavorites.length);
-    if (denominator === 0) return 1;
-    return (added + removed) / denominator;
-}
 
 function timestampMillis(value) {
     if (!value) return 0;
@@ -463,16 +379,6 @@ function timestampMillis(value) {
     if (typeof value === "number") return value;
     const parsed = Date.parse(value);
     return Number.isNaN(parsed) ? 0 : parsed;
-}
-
-function withoutCurrentFavorites(recommendations, favorites) {
-    const favoriteNames = new Set(favorites.map((f) => f.toLowerCase()));
-
-    return (recommendations || []).filter((game) => {
-        const name = String(game && game.name ? game.name : "").trim().toLowerCase();
-        if (!name) return true;
-        return !favoriteNames.has(name);
-    });
 }
 
 async function readRecommendCache(uid) {
@@ -525,99 +431,6 @@ function sleep(ms) {
     return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-function openaiErrorFields(err) {
-    const nested = err && err.error && typeof err.error === "object" ? err.error : null;
-    const status = err && Number.isInteger(err.status) ? err.status : null;
-    const code = (err && typeof err.code === "string" && err.code)
-        || (nested && typeof nested.code === "string" && nested.code)
-        || null;
-    const type = (err && typeof err.type === "string" && err.type)
-        || (nested && typeof nested.type === "string" && nested.type)
-        || null;
-    return { status, code, type };
-}
-
-function isQuotaError(fields) {
-    return QUOTA_CODES.has(fields.code) || QUOTA_CODES.has(fields.type);
-}
-
-function isTimeoutError(err) {
-    return err instanceof OpenAI.APIConnectionTimeoutError
-        || (err && err.name === "APIConnectionTimeoutError");
-}
-
-function isConnectionError(err) {
-    return !isTimeoutError(err) && (
-        err instanceof OpenAI.APIConnectionError
-        || (err && err.name === "APIConnectionError")
-    );
-}
-
-function classifyAIError(err) {
-    const fields = openaiErrorFields(err);
-    if (isQuotaError(fields)) {
-        return { reason: "quota", retry: false };
-    }
-    if (isTimeoutError(err)) {
-        return { reason: "timeout", retry: true };
-    }
-    if (isConnectionError(err)) {
-        return { reason: "upstream", retry: true };
-    }
-    if (fields.status === 401 || fields.status === 403) {
-        return { reason: "auth", retry: false };
-    }
-    if (fields.status === 400) {
-        return { reason: "upstream", retry: false };
-    }
-    if (fields.status === 429) {
-        return { reason: "rate_limit", retry: true };
-    }
-    if (fields.status !== null && fields.status >= 500) {
-        return { reason: "upstream", retry: true };
-    }
-    return { reason: "upstream", retry: false };
-}
-
-function responseIsUnusable(response) {
-    if (!response || typeof response !== "object") return true;
-    if (response.error) return true;
-    if (response.status && response.status !== "completed") return true;
-    if (typeof response.output_text !== "string" || !response.output_text.trim()) return true;
-
-    const output = Array.isArray(response.output) ? response.output : [];
-    for (const item of output) {
-        if (!item || typeof item !== "object") continue;
-        if (item.type === "refusal") return true;
-        if (!Array.isArray(item.content)) continue;
-        for (const part of item.content) {
-            if (part && part.type === "refusal") return true;
-        }
-    }
-    return false;
-}
-
-function mapRecommendations(recommendations, pool) {
-    const seen = new Set();
-    const games = [];
-
-    for (const item of recommendations || []) {
-        const game = pool[item && item.index];
-        if (!game || typeof game !== "object") continue;
-
-        const hasId = game.id !== null && game.id !== undefined && game.id !== "";
-        const name = String(game.name || "").trim();
-        if (!hasId && !name) continue;
-
-        const key = hasId ? `id:${game.id}` : `name:${name.toLowerCase()}`;
-        if (seen.has(key)) continue;
-        seen.add(key);
-        games.push({ ...game, reason: item.reason });
-    }
-
-    return games;
-}
-
 async function createModelResponse(client, body) {
     const started = Date.now();
     let attempts = 0;
@@ -666,72 +479,6 @@ async function createModelResponse(client, body) {
 
 // -------- daily usage --------
 // One Chicago day. Count only a cache miss that is about to call OpenAI.
-
-function chicagoParts(date) {
-    const fmt = new Intl.DateTimeFormat("en-US", {
-        timeZone: CHICAGO_TZ,
-        year: "numeric",
-        month: "2-digit",
-        day: "2-digit",
-        hour: "2-digit",
-        minute: "2-digit",
-        second: "2-digit",
-        hourCycle: "h23",
-    });
-    const map = {};
-    for (const part of fmt.formatToParts(date)) {
-        if (part.type !== "literal") map[part.type] = part.value;
-    }
-
-    let hour = Number(map.hour);
-    if (hour === 24) hour = 0;
-
-    return {
-        year: Number(map.year),
-        month: Number(map.month),
-        day: Number(map.day),
-        hour,
-        minute: Number(map.minute),
-        second: Number(map.second),
-    };
-}
-
-function chicagoDateString(date = new Date()) {
-    const parts = chicagoParts(date);
-    const month = String(parts.month).padStart(2, "0");
-    const day = String(parts.day).padStart(2, "0");
-    return `${parts.year}-${month}-${day}`;
-}
-
-function chicagoOffsetMs(instant) {
-    const parts = chicagoParts(instant);
-    const wallAsUtc = Date.UTC(
-        parts.year,
-        parts.month - 1,
-        parts.day,
-        parts.hour,
-        parts.minute,
-        parts.second
-    );
-    return wallAsUtc - instant.getTime();
-}
-
-function nextChicagoMidnight(now = new Date()) {
-    const parts = chicagoParts(now);
-    const nextDay = new Date(Date.UTC(parts.year, parts.month - 1, parts.day + 1));
-    const wallAsUtc = Date.UTC(
-        nextDay.getUTCFullYear(),
-        nextDay.getUTCMonth(),
-        nextDay.getUTCDate(),
-        0,
-        0,
-        0
-    );
-    let utc = wallAsUtc - chicagoOffsetMs(new Date(wallAsUtc));
-    const adjusted = wallAsUtc - chicagoOffsetMs(new Date(utc));
-    if (adjusted !== utc) utc = adjusted;
-    return new Date(utc).toISOString();
-}
 
 function isOwner(user) {
     return Boolean(user && OWNER_EMAILS.includes(user.email));
