@@ -44,14 +44,14 @@ async function signUp(email) {
     return { token: data.idToken, uid: data.localId };
 }
 
-async function recommend(token, favorites) {
+async function recommend(token, favorites, extra = {}) {
     const response = await fetch(`${API}/recommend`, {
         method: "POST",
         headers: {
             "content-type": "application/json",
             authorization: `Bearer ${token}`,
         },
-        body: JSON.stringify({ favorites }),
+        body: JSON.stringify({ favorites, ...extra }),
     });
     const text = await response.text();
     let body = null;
@@ -185,6 +185,7 @@ describe("emulator", { concurrency: 1 }, () => {
         users.many = await signUp("many@example.com");
         users.caseHit = await signUp("case-hit@example.com");
         users.caseDrop = await signUp("case-drop@example.com");
+        users.genres = await signUp("genres@example.com");
         users.anon = await signUp(null);
         await seedCandidates();
         const status = await fetch(`${API}/status`);
@@ -358,6 +359,55 @@ describe("emulator", { concurrency: 1 }, () => {
         );
         assert.equal(await usageCount(users.caseDrop.uid), 0);
         assert.equal((await openaiCalls()).length, 0);
+    });
+
+    test("topGenres Action sends only Action games to OpenAI", async () => {
+        const games = [
+            ...Array.from({ length: 8 }, (_, index) => ({
+                id: index + 1,
+                name: `Action ${index}`,
+                genres: [{ id: 1, name: "Action" }],
+                rating: 4,
+                added: 10 + index,
+            })),
+            ...Array.from({ length: 2 }, (_, index) => ({
+                id: index + 20,
+                name: `RPG ${index}`,
+                genres: [{ id: 2, name: "RPG" }],
+                rating: 4,
+                added: index,
+            })),
+        ];
+        const existing = await db.collection("rawgTopGames").get();
+        const batch = db.batch();
+        for (const doc of existing.docs) batch.delete(doc.ref);
+        for (const entry of games) {
+            batch.set(db.collection("rawgTopGames").doc(String(entry.id)), entry);
+        }
+        batch.set(db.collection("meta").doc("candidates"), {
+            version: "test-v2",
+            count: games.length,
+        });
+        await batch.commit();
+
+        await clearUser(users.genres.uid);
+        await setUsage("global", 0);
+        await resetOpenAI();
+
+        const result = await recommend(users.genres.token, ["Hades"], { topGenres: ["Action"] });
+        assert.equal(result.status, 200, JSON.stringify(result.body && result.body.error));
+        assert.equal(result.body.cached, false);
+
+        const calls = await openaiCalls();
+        assert.equal(calls.length, 1);
+        const match = String(calls[0].input).match(/Candidate games \(JSON array\):\n([\s\S]*?)\n\nFrom ONLY/);
+        assert.ok(match);
+        const sent = JSON.parse(match[1]);
+        assert.ok(sent.length >= 8);
+        assert.equal(sent.every((entry) =>
+            (entry.genres || []).some((genre) => String(genre.name).toLowerCase() === "action")
+        ), true);
+        assert.equal(sent.some((entry) => String(entry.name).startsWith("RPG")), false);
     });
 
     test("refreshCandidates writes 200 games, and 401 or 50 games throw without writes", async () => {
