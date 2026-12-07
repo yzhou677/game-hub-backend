@@ -439,8 +439,8 @@ function normalizeFavorites(favorites) {
 }
 
 function favoriteChangeRatio(oldFavorites, newFavorites) {
-    const oldSet = new Set(oldFavorites);
-    const newSet = new Set(newFavorites);
+    const oldSet = new Set(oldFavorites.map((name) => String(name).toLowerCase()));
+    const newSet = new Set(newFavorites.map((name) => String(name).toLowerCase()));
     let added = 0;
     let removed = 0;
 
@@ -466,7 +466,7 @@ function timestampMillis(value) {
 }
 
 function withoutCurrentFavorites(recommendations, favorites) {
-    const favoriteNames = new Set(favorites);
+    const favoriteNames = new Set(favorites.map((f) => f.toLowerCase()));
 
     return (recommendations || []).filter((game) => {
         const name = String(game && game.name ? game.name : "").trim().toLowerCase();
